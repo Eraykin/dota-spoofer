@@ -3,6 +3,9 @@
 #include <string>
 #include <sstream>
 #include <iomanip>
+#include <vector>
+#include <algorithm>
+#include <cstdio>
 #include <windows.h>
 #include <tlhelp32.h>
 #include <random>
@@ -88,6 +91,73 @@ bool AskUser(const std::string& message) {
     return (answer == 'y' || answer == 'Y');
 }
 
+// вспомогательные функции для сохранения/восстановления даты создания папки
+bool GetDirectoryCreationTime(const fs::path& dir, FILETIME& outCreation) {
+    // Read creation time without opening the directory handle explicitly
+    // (иногда CreateFile может не сработать для защищённых папок).
+    WIN32_FILE_ATTRIBUTE_DATA attr;
+    if (!GetFileAttributesExW(dir.wstring().c_str(), GetFileExInfoStandard, &attr)) {
+        return false;
+    }
+
+    outCreation = attr.ftCreationTime;
+    return true;
+}
+
+bool SetDirectoryCreationTime(const fs::path& dir, const FILETIME& creation) {
+    HANDLE hDir = CreateFileW(
+        dir.wstring().c_str(),
+        FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+
+    if (hDir == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    bool ok = SetFileTime(hDir, &creation, nullptr, nullptr) != 0;
+    CloseHandle(hDir);
+    return ok;
+}
+
+// преобразует FILETIME в строку вида YYYY-MM-DD HH:MM:SS
+std::string FileTimeToString(const FILETIME& ft) {
+    SYSTEMTIME stUTC, stLocal;
+    FileTimeToSystemTime(&ft, &stUTC);
+    SystemTimeToTzSpecificLocalTime(nullptr, &stUTC, &stLocal);
+
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d",
+                  stLocal.wYear, stLocal.wMonth, stLocal.wDay,
+                  stLocal.wHour, stLocal.wMinute, stLocal.wSecond);
+    return std::string(buf);
+}
+
+// Собирает дату создания для всех директорий в дереве (включая root)
+void CollectDirectoryCreationTimes(const fs::path& root, std::vector<std::pair<fs::path, FILETIME>>& outTimes) {
+    if (!fs::exists(root) || !fs::is_directory(root)) {
+        return;
+    }
+
+    FILETIME ft;
+    if (GetDirectoryCreationTime(root, ft)) {
+        outTimes.emplace_back(root, ft);
+    }
+
+    for (auto it = fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied);
+         it != fs::recursive_directory_iterator();
+         ++it) {
+        if (it->is_directory()) {
+            if (GetDirectoryCreationTime(it->path(), ft)) {
+                outTimes.emplace_back(it->path(), ft);
+            }
+        }
+    }
+}
+
 // киляем стим чтоб он не лочил файлы пока мы их удаляем
 void KillProcessByName(const std::wstring& processName) {
     HANDLE hSnapShot = CreateToolhelp32Snapshot(TH32CS_SNAPALL, 0);
@@ -124,13 +194,70 @@ void KillProcessByName(const std::wstring& processName) {
 }
 
 // сносим папки и файлы если они вообще есть
-void PromptAndDelete(const fs::path& targetPath) {
+void PromptAndDelete(const fs::path& targetPath, bool preserveCreationTime = false) {
+    std::vector<std::pair<fs::path, FILETIME>> creationTimes;
+
+    // Если опция включена, пытаемся сохранить даты создания всех папок в дереве (для директорий)
+    if (preserveCreationTime && fs::exists(targetPath) && fs::is_directory(targetPath)) {
+        CollectDirectoryCreationTimes(targetPath, creationTimes);
+        if (!creationTimes.empty()) {
+            std::cout << "[i] Saved creation dates for folders in: " << targetPath.string() << "\n";
+            std::cout << "    Root creation time: " << FileTimeToString(creationTimes.front().second) << "\n";
+        } else {
+            DWORD err = GetLastError();
+            std::cout << "[!] Failed to save creation dates for: " << targetPath.string()
+                      << " (error " << err << ")\n";
+        }
+    }
+
     if (fs::exists(targetPath)) {
         if (AskUser(targetPath.string())) {
             try {
                 // ремув алл сносит папку со всей хуйней внутри
                 fs::remove_all(targetPath);
                 std::cout << "[+] Deleted successfully.\n\n";
+
+                if (preserveCreationTime && !creationTimes.empty()) {
+                    // пересоздаем дерево папок и восстанавливаем дату создания для каждой
+                    std::sort(creationTimes.begin(), creationTimes.end(), [](auto& a, auto& b) {
+                        return std::distance(a.first.begin(), a.first.end()) < std::distance(b.first.begin(), b.first.end());
+                    });
+
+                    int debugCount = 0;
+                    const int debugMax = 10;
+                    for (auto& [path, ft] : creationTimes) {
+                        if (!fs::exists(path)) {
+                            if (!fs::create_directories(path)) {
+                                std::cout << "[-] Failed to recreate folder: " << path.string() << "\n";
+                                continue;
+                            }
+                        }
+
+                        if (!SetDirectoryCreationTime(path, ft)) {
+                            DWORD err = GetLastError();
+                            std::cout << "[-] Failed to restore creation time for: " << path.string()
+                                      << " (error " << err << ")\n";
+                        } else if (debugCount < debugMax) {
+                            FILETIME verifyFt;
+                            if (GetDirectoryCreationTime(path, verifyFt)) {
+                                std::cout << "[i] Restored: " << path.string() << " -> "
+                                          << FileTimeToString(verifyFt) << "\n";
+                            }
+                            debugCount++;
+                        }
+                    }
+
+                    // проверка: читаем назад значение и показываем его
+                    {
+                        FILETIME verifyFt;
+                        if (GetDirectoryCreationTime(targetPath, verifyFt)) {
+                            std::cout << "[i] Verified creation time for root: "
+                                      << FileTimeToString(verifyFt) << "\n";
+                        }
+                    }
+
+                    std::cout << "[+] Restored creation dates for: " << targetPath.string() << "\n\n";
+                }
             } catch (const fs::filesystem_error& e) {
                 // если нет прав вылезет эта херня
                 std::cerr << "[-] Failed to delete: " << e.what() << "\n\n";
@@ -274,7 +401,18 @@ void SpoofHWID() {
 
 // ну тут старт проги и так понятно
 int main() {
+    // чтобы русский текст в консоли не выглядел как кракозябры
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+
     std::cout << "=== Dota Spoofer ===\n\n";
+
+    // опционально: сохранять дату создания папок стима при пересоздании
+    bool preserveSteamFolderCreationTime = false;
+    std::cout << "[?] Preserve creation date of Steam folders when recreating? (y/n): ";
+    char preserveAnswer;
+    std::cin >> preserveAnswer;
+    preserveSteamFolderCreationTime = (preserveAnswer == 'y' || preserveAnswer == 'Y');
 
     // гасим стим
     KillProcessByName(L"steam.exe");
@@ -287,8 +425,8 @@ int main() {
     std::cout << "--- Checking Steam root folder ---\n";
 
     // чистим мусорные папки
-    PromptAndDelete(steamInstallPath / "appcache");
-    PromptAndDelete(steamInstallPath / "userdata");
+    PromptAndDelete(steamInstallPath / "appcache", preserveSteamFolderCreationTime);
+    PromptAndDelete(steamInstallPath / "userdata", preserveSteamFolderCreationTime);
 
     // выпиливаем скрытые файлы авторизации ссфн
     // костыль но работает ищет все файлы которые начинаются на ssfn
@@ -296,7 +434,7 @@ int main() {
         for (const auto& entry : fs::directory_iterator(steamInstallPath)) {
             std::string filename = entry.path().filename().string();
             if (filename.find("ssfn") == 0) {
-                PromptAndDelete(entry.path());
+                PromptAndDelete(entry.path(), preserveSteamFolderCreationTime);
             }
         }
     }
@@ -307,7 +445,7 @@ int main() {
     const char* localAppData = std::getenv("LOCALAPPDATA");
     if (localAppData != nullptr) {
         fs::path appDataSteam = fs::path(localAppData) / "Steam";
-        PromptAndDelete(appDataSteam);
+        PromptAndDelete(appDataSteam, preserveSteamFolderCreationTime);
     } else {
         // хз как такое может быть но мало ли винда кривая
         std::cout << "[-] Error: LOCALAPPDATA environment variable not found.\n\n";
